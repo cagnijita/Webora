@@ -1,5 +1,5 @@
 import { Project } from "../models/Project.js";
-import { reviseProject } from "../services/ai.js";
+import { reviseProject, validateAndRepairRevisedFiles } from "../services/ai.js";
 import { applyOperations } from "../services/diff.js";
 
 export function buildManifest(files){
@@ -64,11 +64,14 @@ export async function chat(req, res){
         console.log(`[AI] Got ${result.operations.length} operations: ${result.description}`); 
 
         // Apply operations to file map
-        const { files: updatedFiles, applied, errors } = applyOperations(project.files, result.operations)
+        const { files: rawUpdatedFiles, applied, errors } = applyOperations(project.files, result.operations)
 
         if(errors.length > 0){
             console.warn(`[Diff] Errors applying operations:`, errors);
         }
+
+        // Validate and repair affected JavaScript/JSX files
+        const updatedFiles = await validateAndRepairRevisedFiles(rawUpdatedFiles, result.operations, prompt);
 
         // Update project in DB
         project.files = updatedFiles;

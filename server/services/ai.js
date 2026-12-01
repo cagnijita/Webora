@@ -5,7 +5,8 @@ import { FileCodeSchema, FilePlanSchema, RevisionResultSchema } from './aiSchema
 import { buildFileCodeSystem, FILE_PLAN_SYSTEM, REVISE_SYSTEM } from './prompts.js';
 import { el } from 'zod/v4/locales';
 import { normalizeContent } from './contentNormalizer.js';
-import { validateAndFixCode, validateRevisionContent } from './codeValidator.js';
+import { validateAndFixCode, validateRevisionContent, validateSyntax } from './codeValidator.js';
+import { hashContent } from './diff.js';
 
 // --- OpenRouter Model Client Setup ---
 const MODEL = process.env.OPENROUTER_MODEL || "openrouter/free";
@@ -17,6 +18,29 @@ const openrouter = createOpenAI({
 })
 
 const model = openrouter(MODEL);
+
+// Repair a single file that failed syntax validation using OpenRouter
+async function repairSingleFile(file, code, parseError, allFiles, prompt) {
+    const system = buildFileCodeSystem(allFiles);
+    const repairPrompt = `Project: ${prompt}\n\n` +
+        `The previously generated code for file "${file.path}" has a syntax error:\n` +
+        `Error: ${parseError}\n\n` +
+        `Broken Code:\n\`\`\`jsx\n${code}\n\`\`\`\n\n` +
+        `Please fix the syntax error and return the complete, valid corrected code for ${file.path}.`;
+
+    console.log(`[AI Repair] Repairing syntax error in ${file.path}: ${parseError}`);
+    const { object } = await generateObject({
+        model,
+        schema: FileCodeSchema,
+        system,
+        prompt: repairPrompt,
+        maxRetries: 2,
+    });
+
+    let repairedCode = normalizeContent(object.code);
+    const validation = validateAndFixCode(repairedCode, file.path, { allPlannedFiles: allFiles });
+    return validation.code;
+}
 
 // Generate a single file's code
 async function generateSingleFile(file, allFiles, prompt, alreadyGeneratedFiles){
@@ -40,12 +64,31 @@ async function generateSingleFile(file, allFiles, prompt, alreadyGeneratedFiles)
      }
 
      // Apply post-generation validation and auto-fixing
-     const validation = validateAndFixCode(code, file.path, {allPlannedFiles: allFiles});
-
+     let validation = validateAndFixCode(code, file.path, {allPlannedFiles: allFiles});
      code = validation.code;
 
      if(validation.warnings.length > 0){
         console.log(`[Validator] Code adjustments for ${file.path}:\n  - ${validation.warnings.join("\n  - ")}`);
+     }
+
+     // Validate JS/JSX syntax with Babel parser and repair up to 2 times if invalid
+     let syntaxCheck = validateSyntax(code, file.path);
+     let repairAttempts = 0;
+     const maxRepairAttempts = 2;
+
+     while (!syntaxCheck.valid && repairAttempts < maxRepairAttempts) {
+         repairAttempts++;
+         console.warn(`[Validator] Syntax error in ${file.path} (attempt ${repairAttempts}/${maxRepairAttempts}): ${syntaxCheck.error} (line ${syntaxCheck.line})`);
+         try {
+             code = await repairSingleFile(file, code, syntaxCheck.error, allFiles, prompt);
+             syntaxCheck = validateSyntax(code, file.path);
+         } catch (repairErr) {
+             console.error(`[AI Repair Error] Failed repair attempt ${repairAttempts} for ${file.path}: ${repairErr.message}`);
+         }
+     }
+
+     if (!syntaxCheck.valid) {
+         throw new Error(`Syntax validation failed for ${file.path} after ${maxRepairAttempts} repair attempts: ${syntaxCheck.error} (line ${syntaxCheck.line})`);
      }
 
      console.log(`[AI] Created file: ${file.path} (${code.length} chars)`);
@@ -141,15 +184,16 @@ export async function generateProject(prompt, callbacks){
         const failedPaths = pendingFiles.map((f)=>f.path).join(", ");
         console.error(`[AI] Failed to generate ${pendingFiles.length} files after all retry rounds: ${failedPaths}`);
 
-        if (pendingFiles.some((f) => f.path === "/App.js")){
-            const ext = file.path.split(".").pop()?.toLowerCase();
+        const appFile = pendingFiles.find((f) => f.path === "/App.js");
+        if (appFile){
+            const ext = appFile.path.split(".").pop()?.toLowerCase();
 
             if(ext === "css"){
-                files[file.path] = `/* ${file.description} — Generation failed, please retry */\n`
+                files[appFile.path] = `/* ${appFile.description} — Generation failed, please retry */\n`
             }else{
-                files[file.path] = "import React from 'react';\n\n" + 
+                files[appFile.path] = "import React from 'react';\n\n" + 
                 `// ⚠️ This file could not be generated. Please retry.\n` +
-                `// Purpose: ${file.description}\n\n` + 
+                `// Purpose: ${appFile.description}\n\n` + 
                 "export default function Placeholder() {\n" +
                 "  return (\n" +
                     "    <div className='p-8 text-center text-zinc-400'>\n" +
@@ -167,6 +211,58 @@ export async function generateProject(prompt, callbacks){
     }
 
     return {files, description: plan.projectDescription}
+}
+
+// Validate and repair affected JavaScript/JSX files after revision operations are applied
+export async function validateAndRepairRevisedFiles(files, operations, prompt) {
+    const updatedFiles = { ...files };
+    const allFilesList = Object.keys(updatedFiles).map((p) => ({ path: p }));
+
+    for (const op of operations) {
+        if (!op || !op.path) continue;
+        if (op.op !== "create" && op.op !== "update") continue;
+
+        const rawPath = op.path;
+        const pathWithSlash = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
+        const pathWithoutSlash = rawPath.startsWith("/") ? rawPath.slice(1) : rawPath;
+
+        const actualKey = updatedFiles[pathWithSlash] ? pathWithSlash : (updatedFiles[pathWithoutSlash] ? pathWithoutSlash : pathWithSlash);
+        const isJS = actualKey.endsWith(".js") || actualKey.endsWith(".jsx") || actualKey.endsWith(".mjs") || actualKey.endsWith(".cjs");
+        if (!isJS) continue;
+
+        const fileEntry = updatedFiles[actualKey];
+        if (!fileEntry) continue;
+
+        let code = fileEntry.content;
+        let syntaxCheck = validateSyntax(code, actualKey);
+        let repairAttempts = 0;
+        const maxRepairAttempts = 2;
+
+        while (!syntaxCheck.valid && repairAttempts < maxRepairAttempts) {
+            repairAttempts++;
+            console.warn(`[Validator] Syntax error in revised file ${actualKey} (attempt ${repairAttempts}/${maxRepairAttempts}): ${syntaxCheck.error} (line ${syntaxCheck.line})`);
+            try {
+                code = await repairSingleFile({ path: actualKey }, code, syntaxCheck.error, allFilesList, prompt);
+                syntaxCheck = validateSyntax(code, actualKey);
+            } catch (repairErr) {
+                console.error(`[AI Repair Error] Failed revision repair attempt ${repairAttempts} for ${actualKey}: ${repairErr.message}`);
+                if (repairAttempts >= maxRepairAttempts) {
+                    throw repairErr;
+                }
+            }
+        }
+
+        if (!syntaxCheck.valid) {
+            throw new Error(`Syntax validation failed for revised file ${actualKey} after ${maxRepairAttempts} repair attempts: ${syntaxCheck.error} (line ${syntaxCheck.line})`);
+        }
+
+        updatedFiles[actualKey] = {
+            content: code,
+            hash: hashContent(code),
+        };
+    }
+
+    return updatedFiles;
 }
 
 export async function reviseProject(prompt, manifest, relevantFiles, recentMessages){
